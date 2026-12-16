@@ -1,0 +1,17 @@
+{
+  "tr_galatasaray": ["Galatasaray", "Galatasaray A.Ş.", "Galatasaray SK"],
+  "tr_fenerbahce": ["Fenerbahçe", "Fenerbahce", "Fenerbahçe SK"],
+  "tr_besiktas": ["Beşiktaş", "Besiktas", "Beşiktaş JK"],
+  "tr_trabzonspor": ["Trabzonspor", "Trabzonspor A.Ş."],
+  "tr_basaksehir": ["Başakşehir", "İstanbul Başakşehir", "Basaksehir FK"],
+  "tr_samsunspor": ["Samsunspor", "Yılport Samsunspor"],
+  "tr_goztepe": ["Göztepe", "Goztepe SK"],
+  "en_arsenal": ["Arsenal", "Arsenal FC"],
+  "en_liverpool": ["Liverpool", "Liverpool FC"],
+  "en_man_city": ["Manchester City", "Man City", "Man. City"],
+  "es_real_madrid": ["Real Madrid", "Real Madrid CF"],
+  "es_barcelona": ["Barcelona", "FC Barcelona"],
+  "de_bayern_munich": ["Bayern Münih", "Bayern Munich", "FC Bayern München"],
+  "it_inter": ["Inter", "Inter Milan", "FC Internazionale Milano"],
+  "fr_psg": ["Paris Saint-Germain", "PSG", "Paris SG"]
+}
