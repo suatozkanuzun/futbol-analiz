@@ -23,6 +23,7 @@ from fcm_notifier import FcmTopicNotifier, assert_policy_safe_text
 from iddaa_provider import IddaaBulletinProvider
 from news_injuries import InjuryAndNewsAnalyzer
 from providers_base import FixtureRecord
+from stats_features import StatsCollector
 from team_matcher import TeamMatcher
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -70,11 +71,27 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
     model = DixonColesModel()
     model.fit(train_records)
 
+    stats_collector = StatsCollector()
+    af_standings_cache: dict[tuple[int, int], dict] = {}
     injury_analyzer = InjuryAndNewsAnalyzer()
     rss_headlines = [] if demo_mode else injury_analyzer.fetch_rss_headlines()
 
+    def _lookup_team_stats(cid: str | None) -> dict:
+        if not cid or demo_mode:
+            return {}
+        meta = matcher.get_team_meta(cid)
+        lg_id, season = meta.get("league_id"), meta.get("season")
+        if lg_id and season:
+            key = (int(lg_id), int(season))
+            if key not in af_standings_cache:
+                af_standings_cache[key] = stats_collector.fetch_af_standings(int(lg_id), int(season))
+            return af_standings_cache[key].get(cid, {})
+        return {}
+
     matches_json = []
     for fx in matched_fixtures:
+        h_stats = _lookup_team_stats(fx.home_canonical_id)
+        a_stats = _lookup_team_stats(fx.away_canonical_id)
         adj = injury_analyzer.compute_adjustments(
             home_team_name=fx.home_team_raw,
             away_team_name=fx.away_team_raw,
@@ -83,11 +100,17 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             rss_headlines=rss_headlines,
             api_verified=False,
         )
+        h_gf = float(h_stats.get("gf_per_match", 1.35) or 1.35)
+        a_ga = float(a_stats.get("ga_per_match", 1.30) or 1.30)
+        a_gf = float(a_stats.get("gf_per_match", 1.15) or 1.15)
+        h_ga = float(h_stats.get("ga_per_match", 1.20) or 1.20)
+        stats_h_adj = ((h_gf + a_ga) / 2.0) / 1.325 if h_stats or a_stats else 1.0
+        stats_a_adj = ((a_gf + h_ga) / 2.0) / 1.175 if h_stats or a_stats else 1.0
         pred = model.predict_match(
             home_team=fx.home_canonical_id or fx.home_team_raw,
             away_team=fx.away_canonical_id or fx.away_team_raw,
-            home_adj=adj.home_lambda_adj,
-            away_adj=adj.away_lambda_adj,
+            home_adj=max(0.65, min(1.55, adj.home_lambda_adj * stats_h_adj)),
+            away_adj=max(0.65, min(1.55, adj.away_lambda_adj * stats_a_adj)),
             home_display=fx.home_team_raw,
             away_display=fx.away_team_raw,
         )
@@ -105,17 +128,17 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                 "canonical_id": fx.home_canonical_id,
                 "name": fx.home_team_raw,
                 "short_name": fx.home_team_raw[:3].upper(),
-                "form_last_5": "G-G-B-G-M",
-                "league_rank": 1,
-                "points": 38,
+                "form_last_5": h_stats.get("form_last_5", "-"),
+                "league_rank": h_stats.get("rank"),
+                "points": h_stats.get("points"),
             },
             "away_team": {
                 "canonical_id": fx.away_canonical_id,
                 "name": fx.away_team_raw,
                 "short_name": fx.away_team_raw[:3].upper(),
-                "form_last_5": "G-B-G-M-G",
-                "league_rank": 2,
-                "points": 35,
+                "form_last_5": a_stats.get("form_last_5", "-"),
+                "league_rank": a_stats.get("rank"),
+                "points": a_stats.get("points"),
             },
             "data_completeness": adj.data_completeness,
             "probabilities": {

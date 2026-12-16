@@ -100,6 +100,58 @@ class StatsCollector:
 
         return []
 
+
+    def fetch_af_standings(
+        self, league_id: int, season: int, ttl_seconds: int = 43200
+    ) -> dict[str, dict[str, Any]]:
+        """API-Football üzerinden bir ligin tüm puan durumu ve form verisini tek istekte 12 saat cache ile çeker."""
+        cache_key = f"af_standings_{league_id}_{season}"
+        cached = self.cache.get(cache_key, ttl_seconds)
+        if cached is not None:
+            return cached
+
+        result: dict[str, dict[str, Any]] = {}
+        if not self.af_key or self.af_calls_today >= self.daily_budget:
+            return result
+
+        try:
+            self.af_calls_today += 1
+            resp = requests.get(
+                "https://v3.football.api-sports.io/standings",
+                headers={"x-apisports-key": self.af_key},
+                params={"league": league_id, "season": season},
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                resp_list = resp.json().get("response", [])
+                if resp_list:
+                    standings_groups = resp_list[0].get("league", {}).get("standings", [])
+                    for group in standings_groups:
+                        for row in group:
+                            t = row.get("team", {})
+                            tid = t.get("id")
+                            if not tid:
+                                continue
+                            played = max(1, int(row.get("all", {}).get("played", 1) or 1))
+                            goals = row.get("all", {}).get("goals", {})
+                            gf = float(goals.get("for", 0) or 0)
+                            ga = float(goals.get("against", 0) or 0)
+                            raw_form = str(row.get("form") or "")[-5:]
+                            tr_map = {"W": "G", "D": "B", "L": "M"}
+                            form_tr = "-".join(tr_map.get(ch, ch) for ch in raw_form) if raw_form else "-"
+                            result[f"af_{tid}"] = {
+                                "rank": row.get("rank"),
+                                "points": row.get("points"),
+                                "form_last_5": form_tr,
+                                "gf_per_match": round(gf / played, 2),
+                                "ga_per_match": round(ga / played, 2),
+                            }
+                if result:
+                    self.cache.set(cache_key, result)
+        except Exception as exc:
+            logger.warning("API-Football standings hatası (%s/%s): %s", league_id, season, exc)
+        return result
+
     def fetch_team_recent_matches(
         self, team_id: str, limit: int = 10, ttl_seconds: int = 43200
     ) -> list[dict[str, Any]]:
