@@ -2,10 +2,10 @@
 Takım Adı Eşleştirme Katmanı (Sahte ID Yok, Geniş Kapsam):
 1) İstatistik API'lerinden (API-Football bugün/yarın tüm dünya fikstürü + football-data.org 12 lig)
    takım listelerini ve lig kimliklerini çeker, 24 saat cache'ler.
-2) Bülten takım adlarını normalize edip API takım havuzuyla bulanık eşleştirme (fuzzy matching) yapar.
-3) Güvenli eşleşmeleri kalıcı mapping dosyasına (learned_team_mappings.json) kaydeder.
-4) Eşleşemeyen maçlar için ASLA sahte ID veya yüzde üretmez; bu maçları
-   "kontrol_bekleyenler.json" dosyasına yazar ve analysis_available=False olarak ayırır.
+   - football-data.org için /standings tek çağrıyla hem takım listesini hem puan durumunu alır
+     ve cache/stats/standings_{code}.json dosyasına yazarak 429 rate-limit hatasını önler.
+2) Bülten takım adlarını normalize edip API takım havuzuyla güvenli bulanık eşleştirme yapar.
+3) Eşleşemeyen maçlar için ASLA sahte ID üretmez.
 """
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ STOP_WORDS = {
     "ud", "sd", "rc", "ss", "us", "sv", "tsg", "vfb", "vfl", "bv", "spor", "kulubu",
 }
 DEFAULT_FD_LEAGUES = ["PL", "PD", "BL1", "SA", "FL1", "ELC", "DED", "PPL", "BSA", "CL", "EC", "WC"]
+# Alt yaş / kadın / rezerv takım etiketleri: A takımına yanlış eşleşmesin
+RESERVE_MARKERS = re.compile(r"\((k|w|kadin|women)\)|\b(u17|u18|u19|u20|u21|u23|ii|b)\b", re.IGNORECASE)
 
 
 def normalize_team_name(name: str) -> str:
@@ -42,20 +44,50 @@ def normalize_team_name(name: str) -> str:
 
 
 class ApiTeamDirectory:
-    """API-Football (tüm dünya ligleri) + football-data.org (12 lig) takım havuzunu 24 saat cache'ler."""
+    """API-Football (tüm dünya ligleri) + football-data.org (12 lig standings) takım havuzunu 24 saat cache'ler."""
 
     def __init__(self, cache_path: Path = Path("cache/api_teams_cache.json"), ttl_seconds: int = 86400) -> None:
         self.cache_path = cache_path
+        self.stats_cache_dir = cache_path.parent / "stats"
         self.ttl_seconds = ttl_seconds
         self.fd_key = os.getenv("FOOTBALL_DATA_ORG_KEY", "").strip()
         self.af_key = os.getenv("API_FOOTBALL_KEY", "").strip()
 
+    def _fetch_fd_standings_table(self, code: str) -> list[dict[str, Any]]:
+        """Tek istekle hem takım listesini hem puan durumunu alır (10 istek/dk sınırına uyar)."""
+        self.stats_cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = self.stats_cache_dir / f"standings_{code}.json"
+        if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < 21600:
+            try:
+                return json.loads(cache_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        url = f"https://api.football-data.org/v4/competitions/{code}/standings"
+        for attempt in range(2):
+            try:
+                resp = requests.get(url, headers={"X-Auth-Token": self.fd_key}, timeout=15)
+                if resp.status_code == 200:
+                    standings = resp.json().get("standings", [])
+                    table = standings[0].get("table", []) if standings else []
+                    cache_file.write_text(json.dumps(table, ensure_ascii=False), encoding="utf-8")
+                    return table
+                if resp.status_code == 429 and attempt == 0:
+                    logger.info("football-data 429 (%s); 12 sn beklenip tekrar deneniyor...", code)
+                    time.sleep(12)
+                    continue
+                logger.warning("football-data standings HTTP %s (%s)", resp.status_code, code)
+                return []
+            except Exception as exc:
+                logger.warning("football-data standings hatası (%s): %s", code, exc)
+                return []
+        return []
+
     def load_teams(self) -> dict[str, dict[str, Any]]:
-        """Dönüş: {canonical_id: {"names": [...], "league_id": int|None, "season": int|None}}"""
+        """Dönüş: {canonical_id: {"names": [...], "league_id": int|None, "season": int|None, "fd_league": str|None}}"""
         if self.cache_path.exists() and (time.time() - self.cache_path.stat().st_mtime) < self.ttl_seconds:
             try:
                 raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
-                # Eski liste formatıyla geriye dönük uyumluluk
                 if raw and isinstance(next(iter(raw.values())), list):
                     return {k: {"names": v, "league_id": None, "season": None} for k, v in raw.items()}
                 return raw
@@ -97,32 +129,30 @@ class ApiTeamDirectory:
                 except Exception as exc:
                     logger.warning("API-Football takım havuzu hatası (%s): %s", date_str, exc)
 
-        # 2) football-data.org: 12 ana lig takım listesi
+        # 2) football-data.org: 12 ana lig puan durumundan hem takım havuzu hem standings cache (dakikada 10 istek sınırı için 6.2 sn ara)
         if self.fd_key:
-            for code in DEFAULT_FD_LEAGUES:
-                try:
-                    resp = requests.get(
-                        f"https://api.football-data.org/v4/competitions/{code}/teams",
-                        headers={"X-Auth-Token": self.fd_key},
-                        timeout=12,
-                    )
-                    if resp.status_code == 200:
-                        for t in resp.json().get("teams", []):
-                            cid = f"fd_{t['id']}"
-                            names = [
-                                str(t.get("name", "")),
-                                str(t.get("shortName", "")),
-                                str(t.get("tla", "")),
-                            ]
-                            if cid not in teams_map:
-                                teams_map[cid] = {
-                                    "names": [n for n in names if n],
-                                    "league_id": None,
-                                    "season": None,
-                                    "fd_league": code,
-                                }
-                except Exception as exc:
-                    logger.warning("football-data takım listesi çekilemedi (%s): %s", code, exc)
+            for idx, code in enumerate(DEFAULT_FD_LEAGUES):
+                if idx > 0:
+                    time.sleep(6.2)
+                table = self._fetch_fd_standings_table(code)
+                for row in table:
+                    t = row.get("team", {})
+                    tid = t.get("id")
+                    if not tid:
+                        continue
+                    cid = f"fd_{tid}"
+                    names = [
+                        str(t.get("name", "")),
+                        str(t.get("shortName", "")),
+                        str(t.get("tla", "")),
+                    ]
+                    if cid not in teams_map:
+                        teams_map[cid] = {
+                            "names": [n for n in names if n],
+                            "league_id": None,
+                            "season": None,
+                            "fd_league": code,
+                        }
 
         if teams_map:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,7 +168,7 @@ class TeamMatcher:
         learned_path: Path = Path("cache/learned_team_mappings.json"),
         pending_path: Path = Path("public/kontrol_bekleyenler.json"),
         api_cache_path: Path = Path("cache/api_teams_cache.json"),
-        fuzzy_threshold: float = 0.80,
+        fuzzy_threshold: float = 0.86,
     ) -> None:
         self.aliases_path = aliases_path
         self.learned_path = learned_path
@@ -187,12 +217,16 @@ class TeamMatcher:
         norm = normalize_team_name(raw_name)
         if not norm:
             return None
-        if norm in self.alias_to_canonical:
+        # Kadın / B / U19-U23 takımlarını A takımıyla yanlış eşleştirme
+        is_reserve_or_women = bool(RESERVE_MARKERS.search(raw_name))
+        if not is_reserve_or_women and norm in self.alias_to_canonical:
             return self.alias_to_canonical[norm]
 
         best_score = 0.0
         best_canonical: Optional[str] = None
         for known_norm, canonical_id in self.alias_to_canonical.items():
+            if is_reserve_or_women and not canonical_id.startswith("af_"):
+                continue
             score = SequenceMatcher(None, norm, known_norm).ratio()
             if score > best_score:
                 best_score = score
@@ -208,10 +242,6 @@ class TeamMatcher:
     def partition_fixtures(
         self, fixtures: list[FixtureRecord]
     ) -> tuple[list[FixtureRecord], list[FixtureRecord], list[dict[str, str]]]:
-        """
-        (analiz_edilebilir_maclar, eslesemeyen_maclar, kontrol_bekleyen_kayitlar) döndürür.
-        Eşleşemeyenler için sahte ID veya yüzde üretilmez.
-        """
         matched: list[FixtureRecord] = []
         unmatched_fixtures: list[FixtureRecord] = []
         pending_records: list[dict[str, str]] = []

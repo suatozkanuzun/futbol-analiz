@@ -1,7 +1,7 @@
 """
 Aşama 3: İstatistik Toplama ve Özellik Üretimi (Feature Engineering)
 - football-data.org (10 istek/dk, 12 lig) ve API-Football (100 istek/gün) için
-  agresif disk önbelleği (TTL tabanlı), detaylı hata loglama ve günlük istek bütçesi yönetimi.
+  agresif disk önbelleği (TTL tabanlı), rate-limit koruması ve detaylı hata loglama.
 """
 from __future__ import annotations
 
@@ -81,6 +81,7 @@ class StatsCollector:
         self.af_errors_sample: list[str] = []
         self.af_rate_limited = False
         self.af_blocked_seasons: set[int] = set()
+        self._last_fd_call_ts = 0.0
 
     def _record_af_error(self, msg: str) -> None:
         if len(self.af_errors_sample) < 5 and msg not in self.af_errors_sample:
@@ -93,16 +94,28 @@ class StatsCollector:
         if cached is not None:
             return cached
         if self.fd_key:
-            try:
-                url = f"https://api.football-data.org/v4/competitions/{league_code}/standings"
-                resp = requests.get(url, headers={"X-Auth-Token": self.fd_key}, timeout=15)
-                if resp.status_code == 200:
-                    table = resp.json().get("standings", [{}])[0].get("table", [])
-                    self.cache.set(cache_key, table)
-                    return table
-                logger.warning("football-data standings HTTP %s (%s)", resp.status_code, league_code)
-            except Exception as exc:
-                logger.warning("football-data standings hatası (%s): %s", league_code, exc)
+            url = f"https://api.football-data.org/v4/competitions/{league_code}/standings"
+            for attempt in range(2):
+                elapsed = time.time() - self._last_fd_call_ts
+                if elapsed < 6.2:
+                    time.sleep(6.2 - elapsed)
+                try:
+                    self._last_fd_call_ts = time.time()
+                    resp = requests.get(url, headers={"X-Auth-Token": self.fd_key}, timeout=15)
+                    if resp.status_code == 200:
+                        standings = resp.json().get("standings", [])
+                        table = standings[0].get("table", []) if standings else []
+                        self.cache.set(cache_key, table)
+                        return table
+                    if resp.status_code == 429 and attempt == 0:
+                        logger.info("football-data 429 (%s); 12 sn beklenip tekrar deneniyor...", league_code)
+                        time.sleep(12)
+                        continue
+                    logger.warning("football-data standings HTTP %s (%s)", resp.status_code, league_code)
+                    return []
+                except Exception as exc:
+                    logger.warning("football-data standings hatası (%s): %s", league_code, exc)
+                    return []
         return []
 
     def fetch_fd_standings_map(
