@@ -219,7 +219,8 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
     stats_analyzed = 0
     market_implied_analyzed = 0
 
-    all_fixtures = [(fx, True) for fx in matched_fixtures] + [(fx, False) for fx in unmatched_fixtures]
+    matched_ids = {fx.source_match_id for fx in matched_fixtures}
+    all_fixtures = [(fx, fx.source_match_id in matched_ids) for fx in fixtures]
     for fx, is_matched in all_fixtures:
         market_ref = market_ref_map.get(fx.source_match_id)
         h_stats = _lookup_team_stats(fx.home_canonical_id) if is_matched else {}
