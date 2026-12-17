@@ -1,7 +1,7 @@
 """
 Aşama 3: İstatistik Toplama ve Özellik Üretimi (Feature Engineering)
 - football-data.org (10 istek/dk, 12 lig) ve API-Football (100 istek/gün) için
-  agresif disk önbelleği (TTL tabanlı) ve günlük istek bütçesi yönetimi.
+  agresif disk önbelleği (TTL tabanlı), detaylı hata loglama ve günlük istek bütçesi yönetimi.
 """
 from __future__ import annotations
 
@@ -73,10 +73,18 @@ class StatsCollector:
         daily_api_football_budget: int = 85,
     ) -> None:
         self.cache = cache or AggressiveDiskCache()
-        self.fd_key = os.getenv("FOOTBALL_DATA_ORG_KEY", "")
-        self.af_key = os.getenv("API_FOOTBALL_KEY", "")
+        self.fd_key = os.getenv("FOOTBALL_DATA_ORG_KEY", "").strip()
+        self.af_key = os.getenv("API_FOOTBALL_KEY", "").strip()
         self.daily_budget = daily_api_football_budget
         self.af_calls_today = 0
+        self.af_standings_ok = 0
+        self.af_errors_sample: list[str] = []
+        self.af_rate_limited = False
+
+    def _record_af_error(self, msg: str) -> None:
+        if len(self.af_errors_sample) < 5 and msg not in self.af_errors_sample:
+            self.af_errors_sample.append(msg)
+        logger.warning("API-Football uyarısı: %s", msg)
 
     def fetch_standings(self, league_code: str, ttl_seconds: int = 21600) -> list[dict[str, Any]]:
         cache_key = f"standings_{league_code}"
@@ -91,6 +99,7 @@ class StatsCollector:
                     table = resp.json().get("standings", [{}])[0].get("table", [])
                     self.cache.set(cache_key, table)
                     return table
+                logger.warning("football-data standings HTTP %s (%s)", resp.status_code, league_code)
             except Exception as exc:
                 logger.warning("football-data standings hatası (%s): %s", league_code, exc)
         return []
@@ -135,7 +144,10 @@ class StatsCollector:
             return cached
 
         result: dict[str, dict[str, Any]] = {}
-        if not self.af_key or self.af_calls_today >= self.daily_budget:
+        if not self.af_key:
+            self._record_af_error("API_FOOTBALL_KEY boş.")
+            return result
+        if self.af_rate_limited or self.af_calls_today >= self.daily_budget:
             return result
 
         try:
@@ -146,48 +158,63 @@ class StatsCollector:
                 params={"league": league_id, "season": season},
                 timeout=15,
             )
-            if resp.status_code == 200:
-                resp_list = resp.json().get("response", [])
-                if resp_list:
-                    standings_groups = resp_list[0].get("league", {}).get("standings", [])
-                    for group in standings_groups:
-                        for row in group:
-                            t = row.get("team", {})
-                            tid = t.get("id")
-                            if not tid:
-                                continue
-                            played = max(1, int(row.get("all", {}).get("played", 1) or 1))
-                            goals = row.get("all", {}).get("goals", {})
-                            gf = float(goals.get("for", 0) or 0)
-                            ga = float(goals.get("against", 0) or 0)
-                            raw_form = str(row.get("form") or "")[-5:]
-                            tr_map = {"W": "G", "D": "B", "L": "M"}
-                            form_tr = "-".join(tr_map.get(ch, ch) for ch in raw_form) if raw_form else "-"
-                            pts_sum = sum(3 if ch == "W" else 1 if ch == "D" else 0 for ch in raw_form)
-                            form_ppm = round(pts_sum / len(raw_form), 2) if raw_form else round(float(row.get("points", 0) or 0) / played, 2)
-                            home_block = row.get("home", {}) or {}
-                            away_block = row.get("away", {}) or {}
-                            h_played = max(1, int(home_block.get("played", 0) or 1))
-                            a_played = max(1, int(away_block.get("played", 0) or 1))
-                            h_goals = home_block.get("goals", {}) or {}
-                            a_goals = away_block.get("goals", {}) or {}
-                            result[f"af_{tid}"] = {
-                                "rank": row.get("rank"),
-                                "points": row.get("points"),
-                                "played": played,
-                                "form_last_5": form_tr,
-                                "form_ppm": form_ppm,
-                                "gf_per_match": round(gf / played, 2),
-                                "ga_per_match": round(ga / played, 2),
-                                "home_gf_per_match": round(float(h_goals.get("for", gf) or 0) / h_played, 2) if home_block.get("played") else round(gf / played, 2),
-                                "home_ga_per_match": round(float(h_goals.get("against", ga) or 0) / h_played, 2) if home_block.get("played") else round(ga / played, 2),
-                                "away_gf_per_match": round(float(a_goals.get("for", gf) or 0) / a_played, 2) if away_block.get("played") else round(gf / played, 2),
-                                "away_ga_per_match": round(float(a_goals.get("against", ga) or 0) / a_played, 2) if away_block.get("played") else round(ga / played, 2),
-                            }
-                if result:
-                    self.cache.set(cache_key, result)
+            if resp.status_code != 200:
+                self._record_af_error(f"HTTP {resp.status_code} (league={league_id}, season={season})")
+                return result
+
+            body = resp.json()
+            errors = body.get("errors")
+            if errors:
+                err_str = json.dumps(errors, ensure_ascii=False)
+                self._record_af_error(f"league={league_id} season={season} errors={err_str}")
+                if "ratelimit" in err_str.lower() or "rate limit" in err_str.lower() or "request limit" in err_str.lower():
+                    self.af_rate_limited = True
+                return result
+
+            resp_list = body.get("response", [])
+            if resp_list:
+                standings_groups = resp_list[0].get("league", {}).get("standings", [])
+                for group in standings_groups:
+                    for row in group:
+                        t = row.get("team", {})
+                        tid = t.get("id")
+                        if not tid:
+                            continue
+                        played = max(1, int(row.get("all", {}).get("played", 1) or 1))
+                        goals = row.get("all", {}).get("goals", {})
+                        gf = float(goals.get("for", 0) or 0)
+                        ga = float(goals.get("against", 0) or 0)
+                        raw_form = str(row.get("form") or "")[-5:]
+                        tr_map = {"W": "G", "D": "B", "L": "M"}
+                        form_tr = "-".join(tr_map.get(ch, ch) for ch in raw_form) if raw_form else "-"
+                        pts_sum = sum(3 if ch == "W" else 1 if ch == "D" else 0 for ch in raw_form)
+                        form_ppm = round(pts_sum / len(raw_form), 2) if raw_form else round(float(row.get("points", 0) or 0) / played, 2)
+                        home_block = row.get("home", {}) or {}
+                        away_block = row.get("away", {}) or {}
+                        h_played = max(1, int(home_block.get("played", 0) or 1))
+                        a_played = max(1, int(away_block.get("played", 0) or 1))
+                        h_goals = home_block.get("goals", {}) or {}
+                        a_goals = away_block.get("goals", {}) or {}
+                        result[f"af_{tid}"] = {
+                            "rank": row.get("rank"),
+                            "points": row.get("points"),
+                            "played": played,
+                            "form_last_5": form_tr,
+                            "form_ppm": form_ppm,
+                            "gf_per_match": round(gf / played, 2),
+                            "ga_per_match": round(ga / played, 2),
+                            "home_gf_per_match": round(float(h_goals.get("for", gf) or 0) / h_played, 2) if home_block.get("played") else round(gf / played, 2),
+                            "home_ga_per_match": round(float(h_goals.get("against", ga) or 0) / h_played, 2) if home_block.get("played") else round(ga / played, 2),
+                            "away_gf_per_match": round(float(a_goals.get("for", gf) or 0) / a_played, 2) if away_block.get("played") else round(gf / played, 2),
+                            "away_ga_per_match": round(float(a_goals.get("against", ga) or 0) / a_played, 2) if away_block.get("played") else round(ga / played, 2),
+                        }
+            if result:
+                self.af_standings_ok += 1
+                self.cache.set(cache_key, result)
+            else:
+                logger.info("API-Football boş standings döndü (league=%s, season=%s)", league_id, season)
         except Exception as exc:
-            logger.warning("API-Football standings hatası (%s/%s): %s", league_id, season, exc)
+            self._record_af_error(f"istisna league={league_id} season={season}: {exc}")
         return result
 
     def fetch_team_recent_matches(
@@ -197,7 +224,7 @@ class StatsCollector:
         cached = self.cache.get(cache_key, ttl_seconds)
         if cached is not None:
             return cached
-        if self.af_key and self.af_calls_today < self.daily_budget:
+        if self.af_key and not self.af_rate_limited and self.af_calls_today < self.daily_budget:
             try:
                 self.af_calls_today += 1
                 resp = requests.get(
@@ -207,9 +234,13 @@ class StatsCollector:
                     timeout=15,
                 )
                 if resp.status_code == 200:
-                    matches = resp.json().get("response", [])
+                    body = resp.json()
+                    if body.get("errors"):
+                        self._record_af_error(f"recent team={team_id} errors={json.dumps(body['errors'], ensure_ascii=False)}")
+                        return []
+                    matches = body.get("response", [])
                     self.cache.set(cache_key, matches)
                     return matches
             except Exception as exc:
-                logger.warning("API-Football son maçlar hatası (%s): %s", team_id, exc)
+                self._record_af_error(f"recent hatası team={team_id}: {exc}")
         return []

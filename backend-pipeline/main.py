@@ -1,8 +1,8 @@
 """
 Aşama 6: Uçtan Uca Backend Pipeline Orkestratörü (main.py)
 - Eşleşen maçlar için analysis_available=True ve Dixon-Coles olasılıkları üretir.
-- Eşleşemeyen maçlar için ASLA sahte yüzde üretmez: analysis_available=False,
-  probabilities=None olarak yayınlar ve kontrol_bekleyenler.json dosyasına yazar.
+- Eşleşemeyen veya istatistiği eksik maçlar için ASLA sahte yüzde üretmez: analysis_available=False,
+  probabilities=None olarak yayınlar ve teşhis bilgisini meta.json içine yazar.
 """
 from __future__ import annotations
 
@@ -64,6 +64,10 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         market_ref_map = bulletin.extract_market_reference_map() if source_used == bulletin.name else {}
 
     matched_fixtures, unmatched_fixtures, pending = matcher.partition_fixtures(fixtures)
+    logger.info(
+        "Takım eşleştirme sonucu: Eşleşen=%d | Eşleşemeyen=%d | Toplam=%d",
+        len(matched_fixtures), len(unmatched_fixtures), len(fixtures),
+    )
 
     hist_data = generate_realistic_3season_dataset(seed=7)
     train_records = [
@@ -274,9 +278,17 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         "mode": "B",
         "source_used": source_used,
         "total_matches": len(matches_json),
+        "matched_team_pairs": len(matched_fixtures),
         "analyzed_matches": len(analyzed_only),
+        "skipped_no_stats": skipped_no_stats,
         "unmatched_no_analysis": len(unmatched_fixtures) + skipped_no_stats,
         "market_odds_count": len(market_ref_map),
+        "af_stats_diagnostics": {
+            "calls_made": stats_collector.af_calls_today,
+            "leagues_with_standings": stats_collector.af_standings_ok,
+            "rate_limited": stats_collector.af_rate_limited,
+            "errors_sample": stats_collector.af_errors_sample,
+        },
         "bulletin_diagnostics": bulletin_diag,
         "warnings": warnings,
     }
@@ -288,8 +300,8 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
     notifier.send_daily_ready(match_count=len(analyzed_only), featured_count=len(featured_ids))
 
     logger.info(
-        "Pipeline tamamlandı: Toplam=%d | Tam Analiz=%d | Analiz Yok=%d",
-        len(matches_json), len(analyzed_only), len(unmatched_fixtures) + skipped_no_stats,
+        "Pipeline tamamlandı: Toplam=%d | Eşleşen=%d | Tam Analiz=%d | İstatistik Yok=%d | AF Standings OK=%d",
+        len(matches_json), len(matched_fixtures), len(analyzed_only), skipped_no_stats, stats_collector.af_standings_ok,
     )
     return meta_payload
 
