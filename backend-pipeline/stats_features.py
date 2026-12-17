@@ -80,6 +80,7 @@ class StatsCollector:
         self.af_standings_ok = 0
         self.af_errors_sample: list[str] = []
         self.af_rate_limited = False
+        self.af_blocked_seasons: set[int] = set()
 
     def _record_af_error(self, msg: str) -> None:
         if len(self.af_errors_sample) < 5 and msg not in self.af_errors_sample:
@@ -147,7 +148,7 @@ class StatsCollector:
         if not self.af_key:
             self._record_af_error("API_FOOTBALL_KEY boş.")
             return result
-        if self.af_rate_limited or self.af_calls_today >= self.daily_budget:
+        if season in self.af_blocked_seasons or self.af_rate_limited or self.af_calls_today >= self.daily_budget:
             return result
 
         try:
@@ -167,7 +168,11 @@ class StatsCollector:
             if errors:
                 err_str = json.dumps(errors, ensure_ascii=False)
                 self._record_af_error(f"league={league_id} season={season} errors={err_str}")
-                if "ratelimit" in err_str.lower() or "rate limit" in err_str.lower() or "request limit" in err_str.lower():
+                err_low = err_str.lower()
+                if "do not have access to this season" in err_low:
+                    self.af_blocked_seasons.add(season)
+                    logger.warning("API-Football sezon=%s ücretsiz planda kapalı; kalan istekler durduruldu.", season)
+                if "ratelimit" in err_low or "rate limit" in err_low or "request limit" in err_low:
                     self.af_rate_limited = True
                 return result
 

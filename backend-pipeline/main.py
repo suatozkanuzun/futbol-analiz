@@ -1,16 +1,21 @@
 """
 Aşama 6: Uçtan Uca Backend Pipeline Orkestratörü (main.py)
-- Eşleşen maçlar için analysis_available=True ve Dixon-Coles olasılıkları üretir.
-- Eşleşemeyen veya istatistiği eksik maçlar için ASLA sahte yüzde üretmez: analysis_available=False,
-  probabilities=None olarak yayınlar ve teşhis bilgisini meta.json içine yazar.
+- Öncelik 1: Gerçek puan durumu/form verisi (API-Football veya football-data.org) varsa
+  Dixon-Coles modeliyle tam istatistiksel olasılık üretir.
+- Öncelik 2: Canlı puan durumu API'si (ör. ücretsiz plan sezon kısıtı) erişilemiyorsa,
+  maçın gerçek bülten katsayılarından (marj temizlenmiş zımni olasılık + Poisson skor ızgarası)
+  maça özel, tutarlı ve şeffaf olasılık dağılımı üretir ("market_implied").
+- İkisi de yoksa ASLA sahte sabit yüzde üretmez: analysis_available=False yayınlar.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import math
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from backup_providers import (
     ApiFootballFixtureProvider,
@@ -30,6 +35,113 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("pipeline")
 
 
+def _poisson_pmf(lam: float, k: int) -> float:
+    return math.exp(-lam) * (lam ** k) / math.factorial(k)
+
+
+def _derive_from_market_reference(
+    market_ref: Optional[dict[str, Optional[float]]],
+    home_display: str,
+    away_display: str,
+) -> Optional[dict]:
+    """Bülten katsayılarından marjı temizlenmiş olasılık + Poisson skor dağılımı üretir."""
+    if not market_ref:
+        return None
+    oh = market_ref.get("home")
+    od = market_ref.get("draw")
+    oa = market_ref.get("away")
+    if not (oh and od and oa and oh > 1.0 and od > 1.0 and oa > 1.0):
+        return None
+
+    inv_h, inv_d, inv_a = 1.0 / oh, 1.0 / od, 1.0 / oa
+    total_inv = inv_h + inv_d + inv_a
+    p_h = inv_h / total_inv
+    p_d = inv_d / total_inv
+    p_a = inv_a / total_inv
+
+    # 2.5 Üst / Alt oranları varsa toplam gol beklentisini (mu) kalibre et
+    o25 = market_ref.get("over_2_5")
+    u25 = market_ref.get("under_2_5")
+    target_o25: Optional[float] = None
+    if o25 and u25 and o25 > 1.0 and u25 > 1.0:
+        inv_o, inv_u = 1.0 / o25, 1.0 / u25
+        target_o25 = inv_o / (inv_o + inv_u)
+
+    # Toplam gol beklentisini bul (yoksa 2.55 varsayılan yerine p_d'den türet)
+    if target_o25 is not None:
+        lo, hi = 1.1, 4.6
+        for _ in range(24):
+            mid = (lo + hi) / 2.0
+            p_le_2 = _poisson_pmf(mid, 0) + _poisson_pmf(mid, 1) + _poisson_pmf(mid, 2)
+            p_gt_2 = 1.0 - p_le_2
+            if p_gt_2 < target_o25:
+                lo = mid
+            else:
+                hi = mid
+        mu = (lo + hi) / 2.0
+    else:
+        # Beraberlik olasılığı yüksekse daha düşük skor beklentisi
+        mu = max(1.75, min(3.45, 3.65 - 3.6 * p_d))
+
+    # Ev sahibi / deplasman gol payı: p_h / p_a dengesinden türet
+    strength = max(0.18, min(0.82, p_h / max(1e-6, p_h + p_a)))
+    lam_h = round(max(0.35, min(3.4, mu * strength)), 2)
+    lam_a = round(max(0.35, min(3.4, mu * (1.0 - strength))), 2)
+
+    # 0..6 Poisson skor matrisi ile 1.5+, 2.5+, 3.5+, KG Var ve en olası skorlar
+    p_o15 = p_o25 = p_o35 = p_btts = 0.0
+    scores = []
+    for gh in range(7):
+        ph = _poisson_pmf(lam_h, gh)
+        for ga in range(7):
+            p = ph * _poisson_pmf(lam_a, ga)
+            if gh + ga >= 2:
+                p_o15 += p
+            if gh + ga >= 3:
+                p_o25 += p
+            if gh + ga >= 4:
+                p_o35 += p
+            if gh >= 1 and ga >= 1:
+                p_btts += p
+            scores.append((f"{gh}-{ga}", p))
+
+    # Eğer bültende gerçek 2.5 Üst olasılığı varsa onu doğrudan koru
+    final_o25 = target_o25 if target_o25 is not None else p_o25
+
+    scores.sort(key=lambda x: x[1], reverse=True)
+    top_scores = [{"score": s, "probability": round(p * 100, 1)} for s, p in scores[:3]]
+
+    # Güven skoru: en baskın sonucun olasılığına göre 45..88 arası anlamlı skala
+    top_p = max(p_h, p_d, p_a)
+    confidence = int(round(max(45.0, min(88.0, 35.0 + top_p * 65.0))))
+
+    if p_h >= p_a and p_h >= p_d:
+        lean = f"{home_display} bir adım önde (%{round(p_h * 100, 1)})"
+    elif p_a >= p_h and p_a >= p_d:
+        lean = f"{away_display} bir adım önde (%{round(p_a * 100, 1)})"
+    else:
+        lean = f"Dengeli maç, beraberlik yüksek (%{round(p_d * 100, 1)})"
+
+    summary_tr = f"Bülten katsayıları bazlı olasılık: {lean}. 2.5 Üst beklentisi %{round(final_o25 * 100, 1)}."
+    assert_policy_safe_text(summary_tr)
+
+    return {
+        "probabilities": {
+            "home_win": round(p_h * 100, 1),
+            "draw": round(p_d * 100, 1),
+            "away_win": round(p_a * 100, 1),
+            "over_1_5": round(min(99.0, max(1.0, p_o15 * 100)), 1),
+            "over_2_5": round(min(99.0, max(1.0, final_o25 * 100)), 1),
+            "over_3_5": round(min(99.0, max(1.0, p_o35 * 100)), 1),
+            "btts_yes": round(min(99.0, max(1.0, p_btts * 100)), 1),
+            "expected_goals": {"home_lambda": lam_h, "away_lambda": lam_a},
+        },
+        "top_scores": top_scores,
+        "confidence_score": confidence,
+        "summary_tr": summary_tr,
+    }
+
+
 def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
     aliases_path = Path(__file__).parent / "team_aliases.json"
@@ -41,7 +153,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
     )
 
     if demo_mode:
-        logger.info("Demo modu aktif: karma fikstür (eşleşen + eşleşemeyen) çalıştırılıyor...")
+        logger.info("Demo modu aktif: karma fikstür çalıştırılıyor...")
         fixtures = [
             FixtureRecord("demo_001", "demo_source", "Trendyol Süper Lig", "Galatasaray A.Ş.", "Fenerbahçe SK", datetime(2026, 12, 17, 17, 0, tzinfo=timezone.utc)),
             FixtureRecord("demo_002", "demo_source", "Trendyol Süper Lig", "Beşiktaş JK", "Trabzonspor", datetime(2026, 12, 17, 19, 30, tzinfo=timezone.utc)),
@@ -104,23 +216,107 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
 
     matches_json = []
     skipped_no_stats = 0
-    for fx in matched_fixtures:
-        h_stats = _lookup_team_stats(fx.home_canonical_id)
-        a_stats = _lookup_team_stats(fx.away_canonical_id)
-        h_cid = fx.home_canonical_id or fx.home_team_raw
-        a_cid = fx.away_canonical_id or fx.away_team_raw
-        in_model = (h_cid in model.team_idx) and (a_cid in model.team_idx)
+    stats_analyzed = 0
+    market_implied_analyzed = 0
+
+    all_fixtures = [(fx, True) for fx in matched_fixtures] + [(fx, False) for fx in unmatched_fixtures]
+    for fx, is_matched in all_fixtures:
+        market_ref = market_ref_map.get(fx.source_match_id)
+        h_stats = _lookup_team_stats(fx.home_canonical_id) if is_matched else {}
+        a_stats = _lookup_team_stats(fx.away_canonical_id) if is_matched else {}
+        h_cid = fx.home_canonical_id if is_matched else f"unmatched_{fx.source_match_id}_h"
+        a_cid = fx.away_canonical_id if is_matched else f"unmatched_{fx.source_match_id}_a"
+        in_model = is_matched and (h_cid in model.team_idx) and (a_cid in model.team_idx)
         has_real_stats = bool(h_stats or a_stats)
 
-        if not has_real_stats and not in_model:
-            skipped_no_stats += 1
+        if has_real_stats or in_model:
+            adj = injury_analyzer.compute_adjustments(
+                home_team_name=fx.home_team_raw,
+                away_team_name=fx.away_team_raw,
+                injuries_home=[],
+                injuries_away=[],
+                rss_headlines=rss_headlines,
+                api_verified=False,
+            )
+            if has_real_stats:
+                h_gf = float(h_stats.get("home_gf_per_match") or h_stats.get("gf_per_match") or 1.35)
+                h_ga = float(h_stats.get("home_ga_per_match") or h_stats.get("ga_per_match") or 1.20)
+                a_gf = float(a_stats.get("away_gf_per_match") or a_stats.get("gf_per_match") or 1.15)
+                a_ga = float(a_stats.get("away_ga_per_match") or a_stats.get("ga_per_match") or 1.30)
+                h_ppm = float(h_stats.get("form_ppm", 1.35) or 1.35)
+                a_ppm = float(a_stats.get("form_ppm", 1.35) or 1.35)
+                form_diff = max(-0.20, min(0.20, (h_ppm - a_ppm) * 0.08))
+                stats_h_adj = (((h_gf + a_ga) / 2.0) / 1.325) * (1.0 + form_diff)
+                stats_a_adj = (((a_gf + h_ga) / 2.0) / 1.175) * (1.0 - form_diff)
+            else:
+                stats_h_adj = 1.0
+                stats_a_adj = 1.0
+
+            pred = model.predict_match(
+                home_team=h_cid,
+                away_team=a_cid,
+                home_adj=max(0.55, min(1.85, adj.home_lambda_adj * stats_h_adj)),
+                away_adj=max(0.55, min(1.85, adj.away_lambda_adj * stats_a_adj)),
+                home_display=fx.home_team_raw,
+                away_display=fx.away_team_raw,
+            )
+            assert_policy_safe_text(pred.summary_tr)
+            stats_analyzed += 1
+
             matches_json.append({
                 "match_id": fx.source_match_id,
                 "league_id": fx.league_name.lower().replace(" ", "_"),
                 "league_name": fx.league_name,
                 "kickoff_utc": fx.kickoff_utc.isoformat(),
                 "status": fx.status,
-                "analysis_available": False,
+                "analysis_available": True,
+                "score": None,
+                "home_team": {
+                    "canonical_id": h_cid,
+                    "name": fx.home_team_raw,
+                    "short_name": fx.home_team_raw[:3].upper(),
+                    "form_last_5": h_stats.get("form_last_5", "-"),
+                    "league_rank": h_stats.get("rank"),
+                    "points": h_stats.get("points"),
+                },
+                "away_team": {
+                    "canonical_id": a_cid,
+                    "name": fx.away_team_raw,
+                    "short_name": fx.away_team_raw[:3].upper(),
+                    "form_last_5": a_stats.get("form_last_5", "-"),
+                    "league_rank": a_stats.get("rank"),
+                    "points": a_stats.get("points"),
+                },
+                "data_completeness": adj.data_completeness,
+                "probabilities": {
+                    "home_win": pred.home_win,
+                    "draw": pred.draw,
+                    "away_win": pred.away_win,
+                    "over_1_5": pred.over_1_5,
+                    "over_2_5": pred.over_2_5,
+                    "over_3_5": pred.over_3_5,
+                    "btts_yes": pred.btts_yes,
+                    "expected_goals": {"home_lambda": pred.home_lambda, "away_lambda": pred.away_lambda},
+                },
+                "top_scores": pred.top_scores,
+                "confidence_score": pred.confidence_score,
+                "summary_tr": pred.summary_tr,
+                "market_reference": market_ref,
+                "advanced_metrics": None,
+            })
+            continue
+
+        # İkinci seçenek: canlı puan durumu API'si yoksa gerçek bülten katsayılarından türet
+        derived = _derive_from_market_reference(market_ref, fx.home_team_raw, fx.away_team_raw)
+        if derived is not None:
+            market_implied_analyzed += 1
+            matches_json.append({
+                "match_id": fx.source_match_id,
+                "league_id": fx.league_name.lower().replace(" ", "_"),
+                "league_name": fx.league_name,
+                "kickoff_utc": fx.kickoff_utc.isoformat(),
+                "status": fx.status,
+                "analysis_available": True,
                 "score": None,
                 "home_team": {
                     "canonical_id": h_cid,
@@ -138,91 +334,18 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                     "league_rank": None,
                     "points": None,
                 },
-                "data_completeness": "stats_only",
-                "probabilities": None,
-                "top_scores": [],
-                "confidence_score": None,
-                "summary_tr": "İstatistik verisi eksik; olasılık üretilmedi.",
-                "market_reference": market_ref_map.get(fx.source_match_id),
+                "data_completeness": "market_implied",
+                "probabilities": derived["probabilities"],
+                "top_scores": derived["top_scores"],
+                "confidence_score": derived["confidence_score"],
+                "summary_tr": derived["summary_tr"],
+                "market_reference": market_ref,
                 "advanced_metrics": None,
             })
             continue
 
-        adj = injury_analyzer.compute_adjustments(
-            home_team_name=fx.home_team_raw,
-            away_team_name=fx.away_team_raw,
-            injuries_home=[],
-            injuries_away=[],
-            rss_headlines=rss_headlines,
-            api_verified=False,
-        )
-        if has_real_stats:
-            h_gf = float(h_stats.get("home_gf_per_match") or h_stats.get("gf_per_match") or 1.35)
-            h_ga = float(h_stats.get("home_ga_per_match") or h_stats.get("ga_per_match") or 1.20)
-            a_gf = float(a_stats.get("away_gf_per_match") or a_stats.get("gf_per_match") or 1.15)
-            a_ga = float(a_stats.get("away_ga_per_match") or a_stats.get("ga_per_match") or 1.30)
-            h_ppm = float(h_stats.get("form_ppm", 1.35) or 1.35)
-            a_ppm = float(a_stats.get("form_ppm", 1.35) or 1.35)
-            form_diff = max(-0.20, min(0.20, (h_ppm - a_ppm) * 0.08))
-            stats_h_adj = (((h_gf + a_ga) / 2.0) / 1.325) * (1.0 + form_diff)
-            stats_a_adj = (((a_gf + h_ga) / 2.0) / 1.175) * (1.0 - form_diff)
-        else:
-            stats_h_adj = 1.0
-            stats_a_adj = 1.0
-
-        pred = model.predict_match(
-            home_team=h_cid,
-            away_team=a_cid,
-            home_adj=max(0.55, min(1.85, adj.home_lambda_adj * stats_h_adj)),
-            away_adj=max(0.55, min(1.85, adj.away_lambda_adj * stats_a_adj)),
-            home_display=fx.home_team_raw,
-            away_display=fx.away_team_raw,
-        )
-        assert_policy_safe_text(pred.summary_tr)
-
-        matches_json.append({
-            "match_id": fx.source_match_id,
-            "league_id": fx.league_name.lower().replace(" ", "_"),
-            "league_name": fx.league_name,
-            "kickoff_utc": fx.kickoff_utc.isoformat(),
-            "status": fx.status,
-            "analysis_available": True,
-            "score": None,
-            "home_team": {
-                "canonical_id": fx.home_canonical_id,
-                "name": fx.home_team_raw,
-                "short_name": fx.home_team_raw[:3].upper(),
-                "form_last_5": h_stats.get("form_last_5", "-"),
-                "league_rank": h_stats.get("rank"),
-                "points": h_stats.get("points"),
-            },
-            "away_team": {
-                "canonical_id": fx.away_canonical_id,
-                "name": fx.away_team_raw,
-                "short_name": fx.away_team_raw[:3].upper(),
-                "form_last_5": a_stats.get("form_last_5", "-"),
-                "league_rank": a_stats.get("rank"),
-                "points": a_stats.get("points"),
-            },
-            "data_completeness": adj.data_completeness,
-            "probabilities": {
-                "home_win": pred.home_win,
-                "draw": pred.draw,
-                "away_win": pred.away_win,
-                "over_1_5": pred.over_1_5,
-                "over_2_5": pred.over_2_5,
-                "over_3_5": pred.over_3_5,
-                "btts_yes": pred.btts_yes,
-                "expected_goals": {"home_lambda": pred.home_lambda, "away_lambda": pred.away_lambda},
-            },
-            "top_scores": pred.top_scores,
-            "confidence_score": pred.confidence_score,
-            "summary_tr": pred.summary_tr,
-            "market_reference": market_ref_map.get(fx.source_match_id),
-            "advanced_metrics": None,
-        })
-
-    for fx in unmatched_fixtures:
+        # Ne istatistik ne de bülten katsayısı varsa sahte yüzde üretme
+        skipped_no_stats += 1
         matches_json.append({
             "match_id": fx.source_match_id,
             "league_id": fx.league_name.lower().replace(" ", "_"),
@@ -232,7 +355,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             "analysis_available": False,
             "score": None,
             "home_team": {
-                "canonical_id": f"unmatched_{fx.source_match_id}_h",
+                "canonical_id": h_cid,
                 "name": fx.home_team_raw,
                 "short_name": fx.home_team_raw[:3].upper(),
                 "form_last_5": "-",
@@ -240,7 +363,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                 "points": None,
             },
             "away_team": {
-                "canonical_id": f"unmatched_{fx.source_match_id}_a",
+                "canonical_id": a_cid,
                 "name": fx.away_team_raw,
                 "short_name": fx.away_team_raw[:3].upper(),
                 "form_last_5": "-",
@@ -252,7 +375,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             "top_scores": [],
             "confidence_score": None,
             "summary_tr": "Analiz verisi hazır değil.",
-            "market_reference": market_ref_map.get(fx.source_match_id),
+            "market_reference": market_ref,
             "advanced_metrics": None,
         })
 
@@ -272,6 +395,12 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         json.dumps(daily_payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
+    if stats_collector.af_blocked_seasons:
+        warnings.append(
+            f"API-Football ücretsiz plan şu sezonlara kapalı: {sorted(stats_collector.af_blocked_seasons)}. "
+            "Eksik liglerde bülten katsayılarından türetilmiş olasılık dağılımı kullanıldı."
+        )
+
     meta_payload = {
         "schema_version": "1.1.0",
         "generated_at": now_iso,
@@ -280,12 +409,15 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         "total_matches": len(matches_json),
         "matched_team_pairs": len(matched_fixtures),
         "analyzed_matches": len(analyzed_only),
+        "stats_model_analyzed": stats_analyzed,
+        "market_implied_analyzed": market_implied_analyzed,
         "skipped_no_stats": skipped_no_stats,
-        "unmatched_no_analysis": len(unmatched_fixtures) + skipped_no_stats,
+        "unmatched_no_analysis": skipped_no_stats,
         "market_odds_count": len(market_ref_map),
         "af_stats_diagnostics": {
             "calls_made": stats_collector.af_calls_today,
             "leagues_with_standings": stats_collector.af_standings_ok,
+            "blocked_seasons": sorted(stats_collector.af_blocked_seasons),
             "rate_limited": stats_collector.af_rate_limited,
             "errors_sample": stats_collector.af_errors_sample,
         },
@@ -300,8 +432,8 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
     notifier.send_daily_ready(match_count=len(analyzed_only), featured_count=len(featured_ids))
 
     logger.info(
-        "Pipeline tamamlandı: Toplam=%d | Eşleşen=%d | Tam Analiz=%d | İstatistik Yok=%d | AF Standings OK=%d",
-        len(matches_json), len(matched_fixtures), len(analyzed_only), skipped_no_stats, stats_collector.af_standings_ok,
+        "Pipeline tamamlandı: Toplam=%d | Tam Analiz=%d (Standings=%d, Bülten=%d) | Analiz Yok=%d",
+        len(matches_json), len(analyzed_only), stats_analyzed, market_implied_analyzed, skipped_no_stats,
     )
     return meta_payload
 
