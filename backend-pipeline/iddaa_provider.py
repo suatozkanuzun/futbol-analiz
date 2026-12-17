@@ -432,3 +432,90 @@ class IddaaBulletinProvider(FixtureProvider):
             self.last_diagnostics.get("error_reason") or "yok",
         )
         return records
+
+    @staticmethod
+    def _parse_odd_value(outcome: dict[str, Any]) -> Optional[float]:
+        for key in ("odd", "o", "v", "od", "oddValue", "value"):
+            raw = outcome.get(key)
+            if raw is None or isinstance(raw, (list, dict)):
+                continue
+            try:
+                val = float(str(raw).replace(",", ".").strip())
+                if 1.01 <= val <= 100.0:
+                    return round(val, 2)
+            except Exception:
+                continue
+        return None
+
+    def extract_market_reference_map(self) -> dict[str, dict[str, Optional[float]]]:
+        """Markasız sayısal bülten katsayılarını (MS 1/X/2 ve 2.5 Alt/Üst) çıkarır."""
+        if self._last_payload is None:
+            return {}
+        events = self._extract_events(self._last_payload)
+        ref_map: dict[str, dict[str, Optional[float]]] = {}
+        for ev in events:
+            try:
+                match_id = str(ev.get("i") or ev.get("id") or ev.get("eid") or "").strip()
+                if not match_id:
+                    continue
+                markets = ev.get("m") or ev.get("markets") or []
+                h_ref = d_ref = a_ref = o25_ref = u25_ref = None
+                for m in markets:
+                    outcomes = m.get("o") or m.get("outcomes") or []
+                    if not outcomes:
+                        continue
+                    m_type = str(m.get("t") if m.get("t") is not None else (m.get("st") if m.get("st") is not None else m.get("type", ""))).strip().upper()
+                    m_sub = str(m.get("sov") if m.get("sov") is not None else (m.get("s") if m.get("s") is not None else "")).replace(",", ".").strip()
+                    m_name = str(m.get("n") or m.get("name") or "").strip().lower()
+
+                    is_1x2 = m_type in ("1", "1X2", "MS", "FT_1X2") or (
+                        len(outcomes) == 3 and ("maç sonucu" in m_name or "match result" in m_name)
+                    )
+                    is_ou25 = (
+                        m_type in ("2.5", "OU_2_5")
+                        or (m_type in ("2", "OU", "TOTAL") and m_sub in ("2.5", "2.50"))
+                        or ("2,5" in m_name or "2.5" in m_name)
+                    )
+
+                    if is_1x2 and len(outcomes) >= 3 and h_ref is None:
+                        by_key: dict[str, float] = {}
+                        for out in outcomes:
+                            lbl = str(out.get("n") or out.get("no") or out.get("k") or out.get("name") or "").strip().upper()
+                            val = self._parse_odd_value(out)
+                            if val is not None and lbl:
+                                by_key[lbl] = val
+                        if "1" in by_key and ("0" in by_key or "X" in by_key) and "2" in by_key:
+                            h_ref = by_key["1"]
+                            d_ref = by_key.get("0") or by_key.get("X")
+                            a_ref = by_key["2"]
+                        else:
+                            h_ref = self._parse_odd_value(outcomes[0])
+                            d_ref = self._parse_odd_value(outcomes[1])
+                            a_ref = self._parse_odd_value(outcomes[2])
+
+                    elif is_ou25 and len(outcomes) >= 2 and o25_ref is None:
+                        for out in outcomes:
+                            lbl = str(out.get("n") or out.get("no") or out.get("k") or out.get("name") or "").strip().lower()
+                            val = self._parse_odd_value(out)
+                            if val is None:
+                                continue
+                            if "alt" in lbl or "under" in lbl or lbl == "1":
+                                u25_ref = val
+                            elif "üst" in lbl or "ust" in lbl or "over" in lbl or lbl == "2":
+                                o25_ref = val
+                        if u25_ref is None and o25_ref is None:
+                            u25_ref = self._parse_odd_value(outcomes[0])
+                            o25_ref = self._parse_odd_value(outcomes[1])
+
+                if any(v is not None for v in (h_ref, d_ref, a_ref, o25_ref, u25_ref)):
+                    ref_map[match_id] = {
+                        "home": h_ref,
+                        "draw": d_ref,
+                        "away": a_ref,
+                        "over_2_5": o25_ref,
+                        "under_2_5": u25_ref,
+                    }
+            except Exception:
+                continue
+        logger.info("Bülten referans katsayı çıkarıldı: %d/%d maçta oran bulundu.", len(ref_map), len(events))
+        return ref_map

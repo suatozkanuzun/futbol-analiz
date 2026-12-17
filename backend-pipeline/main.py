@@ -51,6 +51,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         source_used = "demo_source"
         warnings: list[str] = []
         bulletin_diag = {"method": "demo", "http_status": None, "match_count": len(fixtures), "error_reason": None}
+        market_ref_map = {}
     else:
         bulletin = IddaaBulletinProvider()
         chain = FixtureProviderChain([
@@ -60,6 +61,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         ])
         fixtures, source_used, warnings = chain.fetch_with_fallback()
         bulletin_diag = bulletin.last_diagnostics
+        market_ref_map = bulletin.extract_market_reference_map() if source_used == bulletin.name else {}
 
     matched_fixtures, unmatched_fixtures, pending = matcher.partition_fixtures(fixtures)
 
@@ -73,6 +75,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
 
     stats_collector = StatsCollector()
     af_standings_cache: dict[tuple[int, int], dict] = {}
+    fd_standings_cache: dict[str, dict] = {}
     injury_analyzer = InjuryAndNewsAnalyzer()
     rss_headlines = [] if demo_mode else injury_analyzer.fetch_rss_headlines()
 
@@ -85,13 +88,62 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             key = (int(lg_id), int(season))
             if key not in af_standings_cache:
                 af_standings_cache[key] = stats_collector.fetch_af_standings(int(lg_id), int(season))
-            return af_standings_cache[key].get(cid, {})
+            if cid in af_standings_cache[key]:
+                return af_standings_cache[key][cid]
+        fd_code = meta.get("fd_league")
+        if fd_code:
+            if fd_code not in fd_standings_cache:
+                fd_standings_cache[fd_code] = stats_collector.fetch_fd_standings_map(fd_code)
+            if cid in fd_standings_cache[fd_code]:
+                return fd_standings_cache[fd_code][cid]
         return {}
 
     matches_json = []
+    skipped_no_stats = 0
     for fx in matched_fixtures:
         h_stats = _lookup_team_stats(fx.home_canonical_id)
         a_stats = _lookup_team_stats(fx.away_canonical_id)
+        h_cid = fx.home_canonical_id or fx.home_team_raw
+        a_cid = fx.away_canonical_id or fx.away_team_raw
+        in_model = (h_cid in model.team_idx) and (a_cid in model.team_idx)
+        has_real_stats = bool(h_stats or a_stats)
+
+        if not has_real_stats and not in_model:
+            skipped_no_stats += 1
+            matches_json.append({
+                "match_id": fx.source_match_id,
+                "league_id": fx.league_name.lower().replace(" ", "_"),
+                "league_name": fx.league_name,
+                "kickoff_utc": fx.kickoff_utc.isoformat(),
+                "status": fx.status,
+                "analysis_available": False,
+                "score": None,
+                "home_team": {
+                    "canonical_id": h_cid,
+                    "name": fx.home_team_raw,
+                    "short_name": fx.home_team_raw[:3].upper(),
+                    "form_last_5": "-",
+                    "league_rank": None,
+                    "points": None,
+                },
+                "away_team": {
+                    "canonical_id": a_cid,
+                    "name": fx.away_team_raw,
+                    "short_name": fx.away_team_raw[:3].upper(),
+                    "form_last_5": "-",
+                    "league_rank": None,
+                    "points": None,
+                },
+                "data_completeness": "stats_only",
+                "probabilities": None,
+                "top_scores": [],
+                "confidence_score": None,
+                "summary_tr": "İstatistik verisi eksik; olasılık üretilmedi.",
+                "market_reference": market_ref_map.get(fx.source_match_id),
+                "advanced_metrics": None,
+            })
+            continue
+
         adj = injury_analyzer.compute_adjustments(
             home_team_name=fx.home_team_raw,
             away_team_name=fx.away_team_raw,
@@ -100,17 +152,25 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             rss_headlines=rss_headlines,
             api_verified=False,
         )
-        h_gf = float(h_stats.get("gf_per_match", 1.35) or 1.35)
-        a_ga = float(a_stats.get("ga_per_match", 1.30) or 1.30)
-        a_gf = float(a_stats.get("gf_per_match", 1.15) or 1.15)
-        h_ga = float(h_stats.get("ga_per_match", 1.20) or 1.20)
-        stats_h_adj = ((h_gf + a_ga) / 2.0) / 1.325 if h_stats or a_stats else 1.0
-        stats_a_adj = ((a_gf + h_ga) / 2.0) / 1.175 if h_stats or a_stats else 1.0
+        if has_real_stats:
+            h_gf = float(h_stats.get("home_gf_per_match") or h_stats.get("gf_per_match") or 1.35)
+            h_ga = float(h_stats.get("home_ga_per_match") or h_stats.get("ga_per_match") or 1.20)
+            a_gf = float(a_stats.get("away_gf_per_match") or a_stats.get("gf_per_match") or 1.15)
+            a_ga = float(a_stats.get("away_ga_per_match") or a_stats.get("ga_per_match") or 1.30)
+            h_ppm = float(h_stats.get("form_ppm", 1.35) or 1.35)
+            a_ppm = float(a_stats.get("form_ppm", 1.35) or 1.35)
+            form_diff = max(-0.20, min(0.20, (h_ppm - a_ppm) * 0.08))
+            stats_h_adj = (((h_gf + a_ga) / 2.0) / 1.325) * (1.0 + form_diff)
+            stats_a_adj = (((a_gf + h_ga) / 2.0) / 1.175) * (1.0 - form_diff)
+        else:
+            stats_h_adj = 1.0
+            stats_a_adj = 1.0
+
         pred = model.predict_match(
-            home_team=fx.home_canonical_id or fx.home_team_raw,
-            away_team=fx.away_canonical_id or fx.away_team_raw,
-            home_adj=max(0.65, min(1.55, adj.home_lambda_adj * stats_h_adj)),
-            away_adj=max(0.65, min(1.55, adj.away_lambda_adj * stats_a_adj)),
+            home_team=h_cid,
+            away_team=a_cid,
+            home_adj=max(0.55, min(1.85, adj.home_lambda_adj * stats_h_adj)),
+            away_adj=max(0.55, min(1.85, adj.away_lambda_adj * stats_a_adj)),
             home_display=fx.home_team_raw,
             away_display=fx.away_team_raw,
         )
@@ -154,10 +214,10 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             "top_scores": pred.top_scores,
             "confidence_score": pred.confidence_score,
             "summary_tr": pred.summary_tr,
+            "market_reference": market_ref_map.get(fx.source_match_id),
             "advanced_metrics": None,
         })
 
-    # Eşleşemeyen maçlar: ASLA yüzde üretilmez, listede görünür kalır
     for fx in unmatched_fixtures:
         matches_json.append({
             "match_id": fx.source_match_id,
@@ -188,6 +248,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             "top_scores": [],
             "confidence_score": None,
             "summary_tr": "Analiz verisi hazır değil.",
+            "market_reference": market_ref_map.get(fx.source_match_id),
             "advanced_metrics": None,
         })
 
@@ -214,7 +275,8 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         "source_used": source_used,
         "total_matches": len(matches_json),
         "analyzed_matches": len(analyzed_only),
-        "unmatched_no_analysis": len(unmatched_fixtures),
+        "unmatched_no_analysis": len(unmatched_fixtures) + skipped_no_stats,
+        "market_odds_count": len(market_ref_map),
         "bulletin_diagnostics": bulletin_diag,
         "warnings": warnings,
     }
@@ -227,7 +289,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
 
     logger.info(
         "Pipeline tamamlandı: Toplam=%d | Tam Analiz=%d | Analiz Yok=%d",
-        len(matches_json), len(analyzed_only), len(unmatched_fixtures),
+        len(matches_json), len(analyzed_only), len(unmatched_fixtures) + skipped_no_stats,
     )
     return meta_payload
 

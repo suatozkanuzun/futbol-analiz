@@ -4,5 +4,6 @@
   "show_value_indicator": false,
   "ads_enabled": true,
   "min_supported_version_code": 1,
-  "disclaimer_text_tr": "Tahminler olasılıktır, kesinlik içermez. 18+"
+  "disclaimer_text_tr": "Tahminler olasılıktır, kesinlik içermez. 18+",
+  "show_market_reference": true
 }
