@@ -222,7 +222,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
     matched_ids = {fx.source_match_id for fx in matched_fixtures}
     all_fixtures = [(fx, fx.source_match_id in matched_ids) for fx in fixtures]
     fd_recent_cache: dict[int, dict] = {}
-    fd_recent_budget = 16  # 6.2 sn arayla ~1.6 dk üst sınır
+    fd_recent_budget = 36  # 6.2 sn arayla ~3.7 dk üst sınır (daha fazla gerçek son maç/H2H)
 
     def _get_fd_recent(cid: str | None) -> dict:
         if demo_mode or not cid or not cid.startswith("fd_"):
@@ -361,45 +361,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             })
             continue
 
-        # İkinci seçenek: canlı puan durumu API'si yoksa gerçek bülten katsayılarından türet
-        derived = _derive_from_market_reference(market_ref, fx.home_team_raw, fx.away_team_raw)
-        if derived is not None:
-            market_implied_analyzed += 1
-            matches_json.append({
-                "match_id": fx.source_match_id,
-                "league_id": fx.league_name.lower().replace(" ", "_"),
-                "league_name": fx.league_name,
-                "kickoff_utc": fx.kickoff_utc.isoformat(),
-                "status": fx.status,
-                "analysis_available": True,
-                "score": None,
-                "home_team": {
-                    "canonical_id": h_cid,
-                    "name": fx.home_team_raw,
-                    "short_name": fx.home_team_raw[:3].upper(),
-                    "form_last_5": "-",
-                    "league_rank": None,
-                    "points": None,
-                },
-                "away_team": {
-                    "canonical_id": a_cid,
-                    "name": fx.away_team_raw,
-                    "short_name": fx.away_team_raw[:3].upper(),
-                    "form_last_5": "-",
-                    "league_rank": None,
-                    "points": None,
-                },
-                "data_completeness": "market_implied",
-                "probabilities": derived["probabilities"],
-                "top_scores": derived["top_scores"],
-                "confidence_score": derived["confidence_score"],
-                "summary_tr": derived["summary_tr"],
-                "market_reference": market_ref,
-                "advanced_metrics": None,
-            })
-            continue
-
-        # Ne istatistik ne de bülten katsayısı varsa sahte yüzde üretme
+        # Bülten katsayılarından tahmin üretme — gerçek istatistik yoksa sadece analiz yok olarak işaretle
         skipped_no_stats += 1
         matches_json.append({
             "match_id": fx.source_match_id,
