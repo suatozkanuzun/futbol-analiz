@@ -433,9 +433,18 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             except Exception as exc:
                 logger.warning("Gemini YZ tahmin adımı atlandı: %s", exc)
 
+    # Eleştirmen / Kalibrasyon ajanı: güven puanlarını denetler ve öne çıkanları seçer
+    critic_diag: dict = {}
+    try:
+        from critic_agent import apply_critic_calibration
+        featured_ids, critic_diag = apply_critic_calibration(matches_json, rss_headlines, top_featured=5)
+    except Exception as exc:
+        logger.warning("Eleştirmen ajanı atlandı: %s", exc)
+        analyzed_fallback = [m for m in matches_json if m["analysis_available"]]
+        sorted_by_conf = sorted(analyzed_fallback, key=lambda x: x["confidence_score"] or 0, reverse=True)
+        featured_ids = [m["match_id"] for m in sorted_by_conf[:5]]
+
     analyzed_only = [m for m in matches_json if m["analysis_available"]]
-    sorted_by_conf = sorted(analyzed_only, key=lambda x: x["confidence_score"] or 0, reverse=True)
-    featured_ids = [m["match_id"] for m in sorted_by_conf[:5]]
 
     now_iso = datetime.now(timezone.utc).isoformat()
     daily_payload = {
@@ -449,12 +458,18 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         json.dumps(daily_payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
+    eval_diag: dict = {}
     if not demo_mode:
         try:
             from results_fetcher import fetch_and_save_results
             fetch_and_save_results(output_dir, days_back=3)
         except Exception as exc:
             logger.warning("results.json üretimi atlandı: %s", exc)
+        try:
+            from evaluator_agent import update_evaluation_history
+            eval_diag = update_evaluation_history(output_dir, matches_json)
+        except Exception as exc:
+            logger.warning("Öz-Değerlendirme ajanı atlandı: %s", exc)
 
     if stats_collector.af_blocked_seasons:
         warnings.append(
@@ -477,6 +492,8 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         "skipped_no_stats": skipped_no_stats,
         "unmatched_no_analysis": skipped_no_stats,
         "market_odds_count": len(market_ref_map),
+        "critic_diagnostics": critic_diag,
+        "evaluation_diagnostics": eval_diag,
         "af_stats_diagnostics": {
             "calls_made": stats_collector.af_calls_today,
             "leagues_with_standings": stats_collector.af_standings_ok,
