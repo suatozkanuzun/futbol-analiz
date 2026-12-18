@@ -221,10 +221,41 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
 
     matched_ids = {fx.source_match_id for fx in matched_fixtures}
     all_fixtures = [(fx, fx.source_match_id in matched_ids) for fx in fixtures]
+    fd_recent_cache: dict[int, dict] = {}
+    fd_recent_budget = 16  # 6.2 sn arayla ~1.6 dk üst sınır
+
+    def _get_fd_recent(cid: str | None) -> dict:
+        if demo_mode or not cid or not cid.startswith("fd_"):
+            return {}
+        try:
+            tid = int(cid.split("_", 1)[1])
+        except Exception:
+            return {}
+        if tid in fd_recent_cache:
+            return fd_recent_cache[tid]
+        if len(fd_recent_cache) >= fd_recent_budget:
+            return {}
+        data = stats_collector.fetch_fd_team_recent_stats(tid, limit=10)
+        fd_recent_cache[tid] = data
+        return data
+
+
+
     for fx, is_matched in all_fixtures:
         market_ref = market_ref_map.get(fx.source_match_id)
-        h_stats = _lookup_team_stats(fx.home_canonical_id) if is_matched else {}
-        a_stats = _lookup_team_stats(fx.away_canonical_id) if is_matched else {}
+        h_stats = dict(_lookup_team_stats(fx.home_canonical_id)) if is_matched else {}
+        a_stats = dict(_lookup_team_stats(fx.away_canonical_id)) if is_matched else {}
+        h_recent = _get_fd_recent(fx.home_canonical_id) if is_matched else {}
+        a_recent = _get_fd_recent(fx.away_canonical_id) if is_matched else {}
+        if h_recent:
+            for k in ("gf_per_match", "ga_per_match", "home_gf_per_match", "home_ga_per_match", "away_gf_per_match", "away_ga_per_match", "form_last_5", "form_ppm"):
+                if h_recent.get(k) is not None:
+                    h_stats[k] = h_recent[k]
+        if a_recent:
+            for k in ("gf_per_match", "ga_per_match", "home_gf_per_match", "home_ga_per_match", "away_gf_per_match", "away_ga_per_match", "form_last_5", "form_ppm"):
+                if a_recent.get(k) is not None:
+                    a_stats[k] = a_recent[k]
+
         h_cid = fx.home_canonical_id if is_matched else f"unmatched_{fx.source_match_id}_h"
         a_cid = fx.away_canonical_id if is_matched else f"unmatched_{fx.source_match_id}_a"
         in_model = is_matched and (h_cid in model.team_idx) and (a_cid in model.team_idx)
@@ -239,6 +270,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                 rss_headlines=rss_headlines,
                 api_verified=False,
             )
+            h2h_note = ""
             if has_real_stats:
                 h_gf = float(h_stats.get("home_gf_per_match") or h_stats.get("gf_per_match") or 1.35)
                 h_ga = float(h_stats.get("home_ga_per_match") or h_stats.get("ga_per_match") or 1.20)
@@ -249,6 +281,20 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                 form_diff = max(-0.20, min(0.20, (h_ppm - a_ppm) * 0.08))
                 stats_h_adj = (((h_gf + a_ga) / 2.0) / 1.325) * (1.0 + form_diff)
                 stats_a_adj = (((a_gf + h_ga) / 2.0) / 1.175) * (1.0 - form_diff)
+
+                # Doğrudan H2H varsa gol beklentisine hafif ağırlık (%15) ekle
+                if h_recent and a_cid.startswith("fd_"):
+                    try:
+                        opp_tid = int(a_cid.split("_", 1)[1])
+                        h2h = [r for r in h_recent.get("h2h_records", []) if r.get("opp_id") == opp_tid]
+                        if h2h:
+                            h2h_h = sum(r["gf"] for r in h2h) / len(h2h)
+                            h2h_a = sum(r["ga"] for r in h2h) / len(h2h)
+                            stats_h_adj = 0.85 * stats_h_adj + 0.15 * (h2h_h / 1.325)
+                            stats_a_adj = 0.85 * stats_a_adj + 0.15 * (h2h_a / 1.175)
+                            h2h_note = f" H2H ({len(h2h)} maç): ort. {round(h2h_h,1)}-{round(h2h_a,1)}."
+                    except Exception:
+                        pass
             else:
                 stats_h_adj = 1.0
                 stats_a_adj = 1.0
@@ -261,7 +307,15 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                 home_display=fx.home_team_raw,
                 away_display=fx.away_team_raw,
             )
-            assert_policy_safe_text(pred.summary_tr)
+            summary_final = pred.summary_tr
+            if h_recent or a_recent:
+                parts = []
+                if h_recent:
+                    parts.append(f"{fx.home_team_raw} son {h_recent['played_recent']} maç ort. {h_recent['gf_per_match']} gol")
+                if a_recent:
+                    parts.append(f"{fx.away_team_raw} son {a_recent['played_recent']} maç ort. {a_recent['gf_per_match']} gol")
+                summary_final = f"Son maçlar & haber bazlı: {', '.join(parts)}.{h2h_note} {pred.summary_tr}"
+            assert_policy_safe_text(summary_final)
             stats_analyzed += 1
 
             matches_json.append({
@@ -301,7 +355,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                 },
                 "top_scores": pred.top_scores,
                 "confidence_score": pred.confidence_score,
-                "summary_tr": pred.summary_tr,
+                "summary_tr": summary_final,
                 "market_reference": market_ref,
                 "advanced_metrics": None,
             })

@@ -148,6 +148,120 @@ class StatsCollector:
             }
         return result
 
+    def fetch_fd_team_recent_stats(
+        self, fd_team_id: int, limit: int = 10, ttl_seconds: int = 43200
+    ) -> dict[str, Any]:
+        """football-data.org üzerinden takımın son N bitmiş resmi maçını çeker (zaman ağırlıklı gol/form)."""
+        cache_key = f"fd_recent_{fd_team_id}_{limit}"
+        cached = self.cache.get(cache_key, ttl_seconds)
+        if cached is not None:
+            return cached
+        if not self.fd_key:
+            return {}
+
+        url = f"https://api.football-data.org/v4/teams/{fd_team_id}/matches"
+        raw_matches: list[dict[str, Any]] = []
+        for attempt in range(2):
+            elapsed = time.time() - self._last_fd_call_ts
+            if elapsed < 6.2:
+                time.sleep(6.2 - elapsed)
+            try:
+                self._last_fd_call_ts = time.time()
+                resp = requests.get(
+                    url,
+                    headers={"X-Auth-Token": self.fd_key},
+                    params={"status": "FINISHED", "limit": limit},
+                    timeout=15,
+                )
+                if resp.status_code == 200:
+                    raw_matches = resp.json().get("matches", []) or []
+                    break
+                if resp.status_code == 429 and attempt == 0:
+                    logger.info("football-data 429 (team %s); 12 sn beklenip tekrar deneniyor...", fd_team_id)
+                    time.sleep(12)
+                    continue
+                logger.warning("football-data recent HTTP %s (team=%s)", resp.status_code, fd_team_id)
+                return {}
+            except Exception as exc:
+                logger.warning("football-data recent hatası (team=%s): %s", fd_team_id, exc)
+                return {}
+
+        if not raw_matches:
+            return {}
+
+        # Tarihe göre eskiden yeniye sırala (yakın maçlara daha yüksek ağırlık)
+        raw_matches.sort(key=lambda m: str(m.get("utcDate", "")))
+        w_sum = 0.0
+        w_gf = w_ga = 0.0
+        h_gf_sum = h_ga_sum = h_cnt = 0.0
+        a_gf_sum = a_ga_sum = a_cnt = 0.0
+        form_chars: list[str] = []
+        pts_total = 0
+        recent_summary: list[str] = []
+        h2h_records: list[dict[str, Any]] = []
+
+        for idx, m in enumerate(raw_matches):
+            ft = m.get("score", {}).get("fullTime", {})
+            hg, ag = ft.get("home"), ft.get("away")
+            if hg is None or ag is None:
+                continue
+            hg, ag = int(hg), int(ag)
+            home_id = m.get("homeTeam", {}).get("id")
+            away_id = m.get("awayTeam", {}).get("id")
+            is_home = (home_id == fd_team_id)
+            gf = hg if is_home else ag
+            ga = ag if is_home else hg
+            opp_id = away_id if is_home else home_id
+
+            # Lineer zaman ağırlığı (en eski ~0.6, en yeni ~1.4)
+            w = 0.6 + 0.8 * ((idx + 1) / max(1, len(raw_matches)))
+            w_sum += w
+            w_gf += w * gf
+            w_ga += w * ga
+            if is_home:
+                h_gf_sum += gf
+                h_ga_sum += ga
+                h_cnt += 1
+            else:
+                a_gf_sum += gf
+                a_ga_sum += ga
+                a_cnt += 1
+
+            if gf > ga:
+                res_char = "G"
+                pts_total += 3
+            elif gf == ga:
+                res_char = "B"
+                pts_total += 1
+            else:
+                res_char = "M"
+            form_chars.append(res_char)
+            recent_summary.append(f"{gf}-{ga} ({res_char})")
+            if opp_id is not None:
+                h2h_records.append({"opp_id": int(opp_id), "gf": gf, "ga": ga})
+
+        if w_sum <= 0:
+            return {}
+
+        n = len(form_chars)
+        avg_gf = round(w_gf / w_sum, 2)
+        avg_ga = round(w_ga / w_sum, 2)
+        stats = {
+            "played_recent": n,
+            "gf_per_match": avg_gf,
+            "ga_per_match": avg_ga,
+            "home_gf_per_match": round(h_gf_sum / h_cnt, 2) if h_cnt > 0 else avg_gf,
+            "home_ga_per_match": round(h_ga_sum / h_cnt, 2) if h_cnt > 0 else avg_ga,
+            "away_gf_per_match": round(a_gf_sum / a_cnt, 2) if a_cnt > 0 else avg_gf,
+            "away_ga_per_match": round(a_ga_sum / a_cnt, 2) if a_cnt > 0 else avg_ga,
+            "form_last_5": "-".join(form_chars[-5:]),
+            "form_ppm": round(pts_total / max(1, n), 2),
+            "recent_results": recent_summary[-5:],
+            "h2h_records": h2h_records,
+        }
+        self.cache.set(cache_key, stats)
+        return stats
+
     def fetch_af_standings(
         self, league_id: int, season: int, ttl_seconds: int = 43200
     ) -> dict[str, dict[str, Any]]:
