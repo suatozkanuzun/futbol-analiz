@@ -396,6 +396,13 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         json.dumps(daily_payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
+    if not demo_mode:
+        try:
+            from results_fetcher import fetch_and_save_results
+            fetch_and_save_results(output_dir, days_back=3)
+        except Exception as exc:
+            logger.warning("results.json üretimi atlandı: %s", exc)
+
     if stats_collector.af_blocked_seasons:
         warnings.append(
             f"API-Football ücretsiz plan şu sezonlara kapalı: {sorted(stats_collector.af_blocked_seasons)}. "
