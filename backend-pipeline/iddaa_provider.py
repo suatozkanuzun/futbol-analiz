@@ -362,6 +362,65 @@ class IddaaBulletinProvider(FixtureProvider):
             return payload["events"]
         return []
 
+    def _build_competition_map(self, payload: dict[str, Any]) -> dict[str, str]:
+        """iddaa JSON içindeki (veya /competitions endpoint'indeki) lig/turnuva ID -> İsim eşleşmesini kurar."""
+        comp_map: dict[str, str] = {}
+
+        def _ingest(items: Any) -> None:
+            if not isinstance(items, list):
+                return
+            for c in items:
+                if not isinstance(c, dict):
+                    continue
+                cid = c.get("i") or c.get("id") or c.get("ci") or c.get("competitionId")
+                cname = str(c.get("n") or c.get("sn") or c.get("name") or c.get("cn") or "").strip()
+                country = str(c.get("cc") or c.get("countryName") or c.get("rn") or c.get("regionName") or "").strip()
+                if cid is not None and cname:
+                    if country and country.lower() not in cname.lower() and len(country) > 2:
+                        comp_map[str(cid)] = f"{country} - {cname}"
+                    else:
+                        comp_map[str(cid)] = cname
+
+        if isinstance(payload.get("data"), dict):
+            _ingest(payload["data"].get("competitions"))
+            _ingest(payload["data"].get("leagues"))
+        _ingest(payload.get("competitions"))
+        _ingest(payload.get("leagues"))
+
+        if not comp_map:
+            try:
+                headers = {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "application/json, text/plain, */*",
+                    "Accept-Language": "tr-TR,tr;q=0.9",
+                    "Referer": "https://www.iddaa.com/",
+                }
+                resp = requests.get(
+                    "https://sportsbookv2.iddaa.com/sportsbook/competitions",
+                    headers=headers,
+                    timeout=10,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        d_inner = data.get("data")
+                        if isinstance(d_inner, list):
+                            _ingest(d_inner)
+                        elif isinstance(d_inner, dict):
+                            _ingest(d_inner.get("competitions") or d_inner.get("items"))
+                        _ingest(data.get("competitions"))
+                    elif isinstance(data, list):
+                        _ingest(data)
+            except Exception as exc:
+                logger.debug("Competitions endpoint okunamadı: %s", exc)
+
+        if comp_map:
+            logger.info("Lig/turnuva sözlüğü yüklendi: %d kayıt", len(comp_map))
+        return comp_map
+
     def fetch_fixtures(self) -> list[FixtureRecord]:
         payload = self._get_raw_payload()
         events = self._extract_events(payload)
@@ -375,8 +434,10 @@ class IddaaBulletinProvider(FixtureProvider):
             )
             raise ProviderError("Birincil kaynaktan 0 maç döndü (render edilemedi).")
 
+        comp_map = self._build_competition_map(payload)
         target_dates = self._target_dates_tr()
         records: list[FixtureRecord] = []
+        named_leagues = 0
         for ev in events:
             try:
                 # Yalnızca futbol (sid/sportId == 1 veya belirtilmemiş)
@@ -387,7 +448,19 @@ class IddaaBulletinProvider(FixtureProvider):
                 match_id = str(ev.get("i") or ev.get("id") or ev.get("eid") or "")
                 home_name = str(ev.get("hn") or ev.get("homeTeam") or "").strip()
                 away_name = str(ev.get("an") or ev.get("awayTeam") or "").strip()
-                league_name = str(ev.get("cn") or ev.get("competitionName") or "Futbol").strip()
+                comp_id = str(ev.get("ci") or ev.get("competitionId") or ev.get("cid") or "").strip()
+                raw_league = (
+                    ev.get("cn")
+                    or ev.get("competitionName")
+                    or ev.get("ln")
+                    or ev.get("leagueName")
+                    or ev.get("tournamentName")
+                    or (comp_map.get(comp_id) if comp_id else None)
+                    or ""
+                )
+                league_name = str(raw_league).strip() or "Futbol"
+                if league_name != "Futbol":
+                    named_leagues += 1
 
                 ts = ev.get("d") or ev.get("kickoff") or ev.get("startDate")
                 if isinstance(ts, (int, float)):
@@ -418,6 +491,7 @@ class IddaaBulletinProvider(FixtureProvider):
             except Exception as exc:
                 logger.debug("Maç parse atlandı: %s", exc)
 
+        logger.info("Gerçek lig/turnuva adı çözülen maç: %d/%d", named_leagues, len(events))
         self.last_diagnostics["match_count"] = len(records)
         if not records:
             self.last_diagnostics["error_reason"] = "boş liste (bugün/yarın futbol maçı yok)"
