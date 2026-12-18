@@ -45,6 +45,7 @@ jobs:
           API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
           FOOTBALL_DATA_ORG_KEY: ${{ secrets.FOOTBALL_DATA_ORG_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HISTORY_SEED_URL: "https://suatozkanuzun.github.io/futbol-analiz/prediction_history.json"
         run: |
           mkdir -p public
           python main.py --out public
