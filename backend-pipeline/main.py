@@ -396,6 +396,43 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
             "advanced_metrics": None,
         })
 
+    ai_estimated_analyzed = 0
+    ai_enriched_summaries = 0
+    if not demo_mode:
+        stats_for_ai = [m for m in matches_json if m["analysis_available"]]
+        if stats_for_ai:
+            try:
+                from gemini_predictor import enrich_stats_matches_with_gemini
+                enriched_map = enrich_stats_matches_with_gemini(stats_for_ai, rss_headlines)
+                for m in matches_json:
+                    new_sum = enriched_map.get(m["match_id"])
+                    if new_sum:
+                        assert_policy_safe_text(new_sum)
+                        m["summary_tr"] = new_sum
+                        ai_enriched_summaries += 1
+            except Exception as exc:
+                logger.warning("Gemini yorum zenginleştirme atlandı: %s", exc)
+
+        missing_for_ai = [m for m in matches_json if not m["analysis_available"]]
+        if missing_for_ai:
+            try:
+                from gemini_predictor import predict_missing_matches_with_gemini
+                ai_map = predict_missing_matches_with_gemini(missing_for_ai, rss_headlines)
+                for m in matches_json:
+                    ai_res = ai_map.get(m["match_id"])
+                    if ai_res:
+                        assert_policy_safe_text(ai_res["summary_tr"])
+                        m["analysis_available"] = True
+                        m["data_completeness"] = "ai_estimated"
+                        m["probabilities"] = ai_res["probabilities"]
+                        m["top_scores"] = ai_res["top_scores"]
+                        m["confidence_score"] = ai_res["confidence_score"]
+                        m["summary_tr"] = ai_res["summary_tr"]
+                        ai_estimated_analyzed += 1
+                skipped_no_stats = sum(1 for m in matches_json if not m["analysis_available"])
+            except Exception as exc:
+                logger.warning("Gemini YZ tahmin adımı atlandı: %s", exc)
+
     analyzed_only = [m for m in matches_json if m["analysis_available"]]
     sorted_by_conf = sorted(analyzed_only, key=lambda x: x["confidence_score"] or 0, reverse=True)
     featured_ids = [m["match_id"] for m in sorted_by_conf[:5]]
@@ -422,7 +459,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
     if stats_collector.af_blocked_seasons:
         warnings.append(
             f"API-Football ücretsiz plan şu sezonlara kapalı: {sorted(stats_collector.af_blocked_seasons)}. "
-            "Eksik liglerde bülten katsayılarından türetilmiş olasılık dağılımı kullanıldı."
+            "Eksik liglerde yalnızca GEMINI_API_KEY tanımlıysa YZ tahmini üretildi; bülten katsayıları kullanılmadı."
         )
 
     meta_payload = {
@@ -434,6 +471,8 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         "matched_team_pairs": len(matched_fixtures),
         "analyzed_matches": len(analyzed_only),
         "stats_model_analyzed": stats_analyzed,
+        "ai_enriched_summaries": ai_enriched_summaries,
+        "ai_estimated_analyzed": ai_estimated_analyzed,
         "market_implied_analyzed": market_implied_analyzed,
         "skipped_no_stats": skipped_no_stats,
         "unmatched_no_analysis": skipped_no_stats,
@@ -456,8 +495,8 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
     notifier.send_daily_ready(match_count=len(analyzed_only), featured_count=len(featured_ids))
 
     logger.info(
-        "Pipeline tamamlandı: Toplam=%d | Tam Analiz=%d (Standings=%d, Bülten=%d) | Analiz Yok=%d",
-        len(matches_json), len(analyzed_only), stats_analyzed, market_implied_analyzed, skipped_no_stats,
+        "Pipeline tamamlandı: Toplam=%d | Tam Analiz=%d (Standings=%d, YZ-Yorum=%d, YZ-Tahmin=%d) | Analiz Yok=%d",
+        len(matches_json), len(analyzed_only), stats_analyzed, ai_enriched_summaries, ai_estimated_analyzed, skipped_no_stats,
     )
     return meta_payload
 
