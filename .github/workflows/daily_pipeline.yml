@@ -2,47 +2,61 @@ name: Daily Football Analysis Pipeline
 
 on:
   schedule:
-    - cron: '30 5,11,15 * * *'
+    # Her gün Türkiye saati ile 08:00 (05:00 UTC)
+    - cron: "0 5 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
-  run-pipeline:
+  build-and-deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-          cache: 'pip'
+          python-version: "3.11"
 
       - name: Install dependencies
+        working-directory: backend-pipeline
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend-pipeline/requirements.txt
-          playwright install chromium
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install requests
+          python -m playwright install chromium || true
 
-      - name: Run data & analysis pipeline
+      - name: Run pipeline
+        working-directory: backend-pipeline
         env:
           API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
           FOOTBALL_DATA_ORG_KEY: ${{ secrets.FOOTBALL_DATA_ORG_KEY }}
-          IDDAA_XHR_URL: ${{ secrets.IDDAA_XHR_URL }}
         run: |
-          cd backend-pipeline
-          python main.py
+          mkdir -p public
+          python main.py --out public
+          if [ ! -f public/privacy-policy.html ] && [ -f privacy-policy.html ]; then
+            cp privacy-policy.html public/privacy-policy.html
+          fi
+          ls -la public
 
-      - name: Publish JSON outputs to Cloudflare Pages
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_PAGES_PROJECT: ${{ secrets.CLOUDFLARE_PAGES_PROJECT }}
-        run: |
-          npx --yes wrangler@latest pages deploy backend-pipeline/public --project-name="$CLOUDFLARE_PAGES_PROJECT"
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: backend-pipeline/public
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
