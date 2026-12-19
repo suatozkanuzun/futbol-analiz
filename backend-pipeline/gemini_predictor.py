@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import re
+import time
 from typing import Any, Optional
 
 import requests
@@ -21,6 +22,30 @@ logger = logging.getLogger(__name__)
 
 GEMINI_MODEL_DEFAULT = "gemini-3.5-flash-lite"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+
+def _post_gemini_with_retry(url: str, api_key: str, payload: dict[str, Any], label: str, max_attempts: int = 3):
+    last_resp = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = requests.post(url, params={"key": api_key}, json=payload, timeout=45)
+        except Exception as exc:
+            if attempt == max_attempts:
+                logger.warning("%s istek hatası (%d/%d): %s", label, attempt, max_attempts, exc)
+                return None
+            time.sleep(2.5 * attempt)
+            continue
+        if resp.status_code == 200:
+            return resp
+        last_resp = resp
+        if resp.status_code in (429, 500, 503, 504) and attempt < max_attempts:
+            logger.info("%s geçici HTTP %s, %d/%d yeniden deneniyor...", label, resp.status_code, attempt, max_attempts)
+            time.sleep(3.0 * attempt)
+            continue
+        break
+    if last_resp is not None:
+        logger.warning("%s HTTP %s: %s", label, last_resp.status_code, last_resp.text[:240])
+    return None
 
 
 def _poisson_pmf(lam: float, k: int) -> float:
@@ -143,19 +168,8 @@ def _call_gemini_batch(
             "responseMimeType": "application/json",
         },
     }
-    try:
-        resp = requests.post(
-            url,
-            params={"key": api_key},
-            json=payload,
-            timeout=45,
-        )
-    except Exception as exc:
-        logger.warning("Gemini API istek hatası: %s", exc)
-        return {}
-
-    if resp.status_code != 200:
-        logger.warning("Gemini API HTTP %s: %s", resp.status_code, resp.text[:240])
+    resp = _post_gemini_with_retry(url, api_key, payload, label="Gemini API")
+    if resp is None:
         return {}
 
     try:
@@ -346,9 +360,8 @@ def enrich_stats_matches_with_gemini(
             },
         }
         try:
-            resp = requests.post(url, params={"key": api_key}, json=payload, timeout=45)
-            if resp.status_code != 200:
-                logger.warning("Gemini yorum zenginleştirme HTTP %s: %s", resp.status_code, resp.text[:200])
+            resp = _post_gemini_with_retry(url, api_key, payload, label="Gemini yorum zenginleştirme")
+            if resp is None:
                 continue
             body = resp.json()
             text = (
