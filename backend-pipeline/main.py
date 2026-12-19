@@ -259,7 +259,9 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
         h_cid = fx.home_canonical_id if is_matched else f"unmatched_{fx.source_match_id}_h"
         a_cid = fx.away_canonical_id if is_matched else f"unmatched_{fx.source_match_id}_a"
         in_model = is_matched and (h_cid in model.team_idx) and (a_cid in model.team_idx)
-        has_real_stats = bool(h_stats or a_stats)
+        # Her iki takımın da gerçek istatistiği olmalı; tek takım eksikse sahte ortalama
+        # varsayımı yapıp amatör takımı favori göstermemek için YZ Tahmini'ne devret.
+        has_real_stats = bool(h_stats and a_stats)
 
         if has_real_stats or in_model:
             adj = injury_analyzer.compute_adjustments(
@@ -271,6 +273,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                 api_verified=False,
             )
             h2h_note = ""
+            has_h2h = False
             if has_real_stats:
                 h_gf = float(h_stats.get("home_gf_per_match") or h_stats.get("gf_per_match") or 1.35)
                 h_ga = float(h_stats.get("home_ga_per_match") or h_stats.get("ga_per_match") or 1.20)
@@ -288,6 +291,7 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                         opp_tid = int(a_cid.split("_", 1)[1])
                         h2h = [r for r in h_recent.get("h2h_records", []) if r.get("opp_id") == opp_tid]
                         if h2h:
+                            has_h2h = True
                             h2h_h = sum(r["gf"] for r in h2h) / len(h2h)
                             h2h_a = sum(r["ga"] for r in h2h) / len(h2h)
                             stats_h_adj = 0.85 * stats_h_adj + 0.15 * (h2h_h / 1.325)
@@ -307,6 +311,20 @@ def run_pipeline(output_dir: Path, demo_mode: bool = False) -> dict:
                 home_display=fx.home_team_raw,
                 away_display=fx.away_team_raw,
             )
+
+            # Dinamik güven puanı: olasılık netliği + veri tamlığı (sabit 52 yerine)
+            spread = max(pred.home_win, pred.draw, pred.away_win) - min(pred.home_win, pred.draw, pred.away_win)
+            dynamic_conf = 44.0 + min(26.0, spread * 0.48)
+            if h_recent and a_recent:
+                dynamic_conf += 8.0
+            elif h_recent or a_recent:
+                dynamic_conf += 4.0
+            if has_h2h:
+                dynamic_conf += 3.0
+            if h_stats.get("rank") is not None and a_stats.get("rank") is not None:
+                dynamic_conf += 3.0
+            pred.confidence_score = round(max(35.0, min(86.0, dynamic_conf)), 1)
+
             summary_final = pred.summary_tr
             if h_recent or a_recent:
                 parts = []
